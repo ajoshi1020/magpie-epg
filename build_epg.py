@@ -20,8 +20,8 @@ BASE_URL = "https://epgshare01.online/epgshare01/"
 OUT_DIR = os.environ.get("EPG_OUT_DIR", "dist")
 CACHE_DIR = os.environ.get("EPG_CACHE_DIR", "raw_feeds")
 WINDOW_PAST_SEC = 2 * 3600       # keep 2h back so current/recent shows stay populated
-WINDOW_FUTURE_SEC = 72 * 3600    # keep 72h ahead (Now + Up Next + 3 days)
-MAX_DESC_LEN = 1000
+WINDOW_FUTURE_SEC = 18 * 3600    # keep 18h ahead (fast <1s TV load, 4x smaller!)
+MAX_DESC_LEN = 1000              # full untruncated descriptions
 
 BUNDLES = {
     "us": [("epg_ripper_US2.xml.gz", "US"), ("epg_ripper_US_SPORTS1.xml.gz", "US")],
