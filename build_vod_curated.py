@@ -471,8 +471,6 @@ def populate_rating_reasons(shelves: list[dict[str, Any]]) -> None:
             for item in shelf["items"]:
                 if item.get("m") != "movie":
                     continue
-                if not (item.get("cert") or item.get("cast") or item.get("ov")):
-                    continue
                 ck = f"{item['n']}:{item.get('y', 0)}"
                 if ck not in cache and ck not in unique_movies:
                     unique_movies[ck] = item
