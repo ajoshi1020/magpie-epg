@@ -458,6 +458,24 @@ def normalize_reason_text(raw: str) -> str:
     return s
 
 
+def supabase_req(method: str, path: str, payload: Any = None) -> Any:
+    supa_url = os.environ.get("SUPABASE_URL", "").strip().rstrip("/")
+    supa_key = os.environ.get("SUPABASE_SERVICE_KEY", "").strip()
+    if not supa_url or not supa_key:
+        return None
+    headers = {
+        "apikey": supa_key,
+        "Authorization": f"Bearer {supa_key}",
+        "Content-Type": "application/json",
+        "Prefer": "resolution=merge-duplicates,return=minimal",
+    }
+    data = json.dumps(payload).encode("utf-8") if payload is not None else None
+    req = urllib.request.Request(f"{supa_url}/rest/v1/{path}", data=data, headers=headers, method=method)
+    with urllib.request.urlopen(req, timeout=20) as resp:
+        raw = resp.read().decode("utf-8")
+        return json.loads(raw) if raw.strip() else None
+
+
 def populate_rating_reasons(shelves: list[dict[str, Any]]) -> None:
     gemini_keys = [
         k.strip()
@@ -470,11 +488,36 @@ def populate_rating_reasons(shelves: list[dict[str, Any]]) -> None:
         if k.strip()
     ]
     cache = load_rating_reasons_cache()
+
+    # Sync any previously completed Supabase rows into local cache (never re-query!)
+    pending_from_supa: list[dict[str, Any]] = []
+    try:
+        done_rows = supabase_req("GET", "magpie_titles?select=key,rating_reason&status=eq.done&rating_reason=neq.")
+        if isinstance(done_rows, list):
+            for row in done_rows:
+                k = str(row.get("key") or "")
+                rr = str(row.get("rating_reason") or "").strip()
+                if k and rr and k not in cache:
+                    cache[k] = rr
+        pend = supabase_req("GET", "magpie_titles?select=key,title,year,is_series&status=eq.pending&limit=60")
+        if isinstance(pend, list):
+            pending_from_supa = pend
+    except Exception as exc:
+        print(f"  ! supabase sync skipped: {exc}", file=sys.stderr)
+
     if not gemini_keys:
         print("GEMINI_API_KEY not set — reusing cached rating reasons only.")
     else:
-        # Collect unique enriched movies needing lookup
+        # Collect unique movies needing lookup (curated shelves + queued titles sent by TV apps!)
         unique_movies: dict[str, dict[str, Any]] = {}
+        for row in pending_from_supa:
+            if row.get("is_series"):
+                continue
+            ck = str(row.get("key") or "")
+            t = str(row.get("title") or "").strip()
+            y = int(row.get("year") or 0)
+            if ck and t and ck not in cache and ck not in unique_movies:
+                unique_movies[ck] = {"t": t, "n": normalize_title(t), "y": y, "m": "movie"}
         for shelf in shelves:
             for item in shelf["items"]:
                 if item.get("m") != "movie":
@@ -534,6 +577,43 @@ def populate_rating_reasons(shelves: list[dict[str, Any]]) -> None:
                 looked_up += 1
                 time.sleep(0.15)
             print(f"  ✓ Rating reasons: looked up {looked_up} via Tavily+Gemini (cache size: {len(cache)})")
+
+    # Upsert completed rows back to Supabase (pending queue -> done + keep permanent DB in sync!)
+    try:
+        upsert_rows = []
+        seen_keys: set[str] = set()
+        for row in pending_from_supa:
+            ck = str(row.get("key") or "")
+            if ck in cache and ck not in seen_keys:
+                seen_keys.add(ck)
+                upsert_rows.append({
+                    "key": ck,
+                    "title": str(row.get("title") or ""),
+                    "year": int(row.get("year") or 0),
+                    "is_series": bool(row.get("is_series")),
+                    "rating_reason": cache[ck],
+                    "status": "done",
+                })
+        for ck, rr in cache.items():
+            if not rr or ck in seen_keys or ":" not in ck:
+                continue
+            norm_part, yr_part = ck.rsplit(":", 1)
+            yr_val = int(yr_part) if yr_part.isdigit() else 0
+            seen_keys.add(ck)
+            upsert_rows.append({
+                "key": ck,
+                "title": norm_part,
+                "year": yr_val,
+                "is_series": False,
+                "rating_reason": rr,
+                "status": "done",
+            })
+        for start in range(0, len(upsert_rows), 100):
+            supabase_req("POST", "magpie_titles", upsert_rows[start : start + 100])
+        if upsert_rows:
+            print(f"  ✓ Synced {len(upsert_rows)} rating reason rows to Supabase")
+    except Exception as exc:
+        print(f"  ! supabase upsert skipped: {exc}", file=sys.stderr)
 
     # Attach cached rating reasons to all matching movie items
     attached = 0
