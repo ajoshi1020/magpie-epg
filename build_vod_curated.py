@@ -144,8 +144,6 @@ def extract_advisories(detail: dict[str, Any], cert: str) -> list[str]:
             tags.append(label)
         if len(tags) >= 4:
             break
-    if not tags and cert.upper() in ("R", "TV-MA", "NC-17", "A"):
-        tags.append("Mature Themes")
     return tags
 
 
