@@ -32,6 +32,9 @@ jobs:
       - name: Build curated VOD shelves (TMDB)
         env:
           TMDB_API_KEY: ${{ secrets.TMDB_API_KEY }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          GEMINI_API_KEY_FALLBACK: ${{ secrets.GEMINI_API_KEY_FALLBACK }}
+          TAVILY_API_KEY: ${{ secrets.TAVILY_API_KEY }}
         run: python3 build_vod_curated.py
 
       - name: Upload Pages artifact

@@ -20,6 +20,8 @@ from typing import Any
 
 TMDB_BASE = "https://api.themoviedb.org/3"
 OUT_PATH = Path(__file__).parent / "dist" / "vod_curated.json"
+REASONS_CACHE_OUT = Path(__file__).parent / "dist" / "rating_reasons_cache.json"
+REASONS_CACHE_URL = "https://ajoshi1020.github.io/magpie-epg/rating_reasons_cache.json"
 
 _NON_ALNUM = re.compile(r"[^a-z0-9]+")
 
@@ -384,6 +386,166 @@ def build_shelves(api_key: str) -> dict[str, Any]:
     }
 
 
+def load_rating_reasons_cache() -> dict[str, str]:
+    try:
+        req = urllib.request.Request(REASONS_CACHE_URL, headers={"User-Agent": "MagpieEPG/1.0"})
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+            if isinstance(data, dict):
+                return {str(k): str(v) for k, v in data.items()}
+    except Exception:
+        pass
+    if REASONS_CACHE_OUT.exists():
+        try:
+            data = json.loads(REASONS_CACHE_OUT.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                return {str(k): str(v) for k, v in data.items()}
+        except Exception:
+            pass
+    return {}
+
+
+def gemini_json(gemini_keys: list[str], prompt: str, timeout: int = 30) -> Any:
+    body = json.dumps({
+        "contents": [{"parts": [{"text": prompt}]}],
+        "generationConfig": {"temperature": 0.0, "responseMimeType": "application/json"},
+    }).encode("utf-8")
+    for key in gemini_keys:
+        if not key:
+            continue
+        url = f"https://generativelanguage.googleapis.com/v1beta/models/gemini-3.1-flash-lite:generateContent?key={key}"
+        req = urllib.request.Request(url, data=body, headers={"Content-Type": "application/json"})
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+            text = data["candidates"][0]["content"]["parts"][0]["text"]
+            return json.loads(text)
+        except Exception:
+            continue
+    return None
+
+
+def tavily_search(tavily_key: str, query: str) -> dict[str, Any] | None:
+    body = json.dumps({
+        "api_key": tavily_key,
+        "query": query,
+        "search_depth": "basic",
+        "max_results": 4,
+        "include_answer": True,
+    }).encode("utf-8")
+    req = urllib.request.Request(
+        "https://api.tavily.com/search",
+        data=body,
+        headers={"Content-Type": "application/json"},
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=20) as resp:
+            return json.loads(resp.read().decode("utf-8"))
+    except Exception:
+        return None
+
+
+def normalize_reason_text(raw: str) -> str:
+    s = (raw or "").strip().strip('"').strip()
+    if not s or s.upper() == "NONE":
+        return ""
+    if s.lower().startswith("for "):
+        s = s[4:].strip()
+    return s
+
+
+def populate_rating_reasons(shelves: list[dict[str, Any]]) -> None:
+    gemini_keys = [
+        k.strip()
+        for k in (os.environ.get("GEMINI_API_KEY", ""), os.environ.get("GEMINI_API_KEY_FALLBACK", ""))
+        if k.strip()
+    ]
+    tavily_key = os.environ.get("TAVILY_API_KEY", "").strip()
+    cache = load_rating_reasons_cache()
+    if not gemini_keys:
+        print("GEMINI_API_KEY not set — reusing cached rating reasons only.")
+    else:
+        # Collect unique enriched movies needing lookup
+        unique_movies: dict[str, dict[str, Any]] = {}
+        for shelf in shelves:
+            for item in shelf["items"]:
+                if item.get("m") != "movie":
+                    continue
+                if not (item.get("cert") or item.get("cast") or item.get("ov")):
+                    continue
+                ck = f"{item['n']}:{item.get('y', 0)}"
+                if ck not in cache and ck not in unique_movies:
+                    unique_movies[ck] = item
+
+        # Step 1: 0 Tavily credits — batch catalog movies (<2025) through Gemini
+        catalog = [(ck, it) for ck, it in unique_movies.items() if (it.get("y") or 0) and (it.get("y") or 0) < 2025]
+        for start in range(0, len(catalog), 25):
+            chunk = catalog[start : start + 25]
+            lines = "\n".join(f"- {it['t']} ({it.get('y', 0)})" for _, it in chunk)
+            prompt = (
+                "For each movie below, give the exact official MPAA/MPA rating reason if you are 100% certain "
+                '(example: "Rated R for some sexuality, nudity and language."). '
+                "If NOT 100% sure, reply NONE. "
+                'Reply ONLY as a JSON object mapping "Title (Year)" to the reason string or "NONE".\n'
+                + lines
+            )
+            res = gemini_json(gemini_keys, prompt, timeout=40)
+            if isinstance(res, dict):
+                for ck, it in chunk:
+                    label = f"{it['t']} ({it.get('y', 0)})"
+                    reason = normalize_reason_text(str(res.get(label, "")))
+                    if reason:
+                        cache[ck] = reason
+
+        # Step 2: Live Tavily + Gemini for remaining uncached movies (capped at 45/run to protect free tier!)
+        if tavily_key:
+            remaining = [(ck, it) for ck, it in unique_movies.items() if ck not in cache]
+            looked_up = 0
+            for ck, it in remaining[:45]:
+                title = it["t"]
+                year = it.get("y") or 0
+                q = f'"{title}" {year if year else ""} MPAA rating "Rated" for'.strip()
+                t_res = tavily_search(tavily_key, q)
+                if not t_res:
+                    continue
+                snippets = []
+                if t_res.get("answer"):
+                    snippets.append("ANSWER: " + str(t_res["answer"]))
+                for r in (t_res.get("results") or [])[:4]:
+                    snippets.append(f"- {r.get('title', '')}: {str(r.get('content', ''))[:350]}")
+                if not snippets:
+                    continue
+                prompt = (
+                    f'Based ONLY on these live web search snippets for "{title}" ({year}), '
+                    'extract the official MPAA/MPA rating reason sentence (example: "Rated R for language."). '
+                    'If no official reason is stated in the snippets, reply NONE. '
+                    'Reply ONLY as JSON: {"reason": "..." or "NONE"}\n\n'
+                    + "\n".join(snippets)
+                )
+                g_res = gemini_json(gemini_keys, prompt, timeout=25)
+                reason = normalize_reason_text(str((g_res or {}).get("reason", "")))
+                cache[ck] = reason  # cache both hits and "" so we don't burn credits re-querying
+                looked_up += 1
+                time.sleep(0.15)
+            print(f"  ✓ Rating reasons: looked up {looked_up} via Tavily+Gemini (cache size: {len(cache)})")
+
+    # Attach cached rating reasons to all matching movie items
+    attached = 0
+    for shelf in shelves:
+        for item in shelf["items"]:
+            if item.get("m") != "movie":
+                continue
+            ck = f"{item['n']}:{item.get('y', 0)}"
+            reason = cache.get(ck, "")
+            if reason:
+                item["rr"] = reason
+                attached += 1
+    print(f"  ✓ Attached official MPAA reasons to {attached} shelf entries")
+
+    REASONS_CACHE_OUT.parent.mkdir(parents=True, exist_ok=True)
+    REASONS_CACHE_OUT.write_text(json.dumps(cache, separators=(",", ":")), encoding="utf-8")
+
+
 def main() -> int:
     api_key = os.environ.get("TMDB_API_KEY", "").strip()
     if not api_key:
@@ -395,6 +557,11 @@ def main() -> int:
     if not payload["shelves"]:
         print("No shelves built — failing.", file=sys.stderr)
         return 1
+
+    try:
+        populate_rating_reasons(payload["shelves"])
+    except Exception as exc:
+        print(f"  ! rating reasons step skipped: {exc}", file=sys.stderr)
 
     OUT_PATH.parent.mkdir(parents=True, exist_ok=True)
     OUT_PATH.write_text(json.dumps(payload, separators=(",", ":")), encoding="utf-8")
