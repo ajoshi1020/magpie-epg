@@ -425,24 +425,28 @@ def gemini_json(gemini_keys: list[str], prompt: str, timeout: int = 30) -> Any:
     return None
 
 
-def tavily_search(tavily_key: str, query: str) -> dict[str, Any] | None:
-    body = json.dumps({
-        "api_key": tavily_key,
-        "query": query,
-        "search_depth": "basic",
-        "max_results": 4,
-        "include_answer": True,
-    }).encode("utf-8")
-    req = urllib.request.Request(
-        "https://api.tavily.com/search",
-        data=body,
-        headers={"Content-Type": "application/json"},
-    )
-    try:
-        with urllib.request.urlopen(req, timeout=20) as resp:
-            return json.loads(resp.read().decode("utf-8"))
-    except Exception:
-        return None
+def tavily_search(tavily_keys: list[str], query: str) -> dict[str, Any] | None:
+    for tavily_key in tavily_keys:
+        if not tavily_key:
+            continue
+        body = json.dumps({
+            "api_key": tavily_key,
+            "query": query,
+            "search_depth": "basic",
+            "max_results": 4,
+            "include_answer": True,
+        }).encode("utf-8")
+        req = urllib.request.Request(
+            "https://api.tavily.com/search",
+            data=body,
+            headers={"Content-Type": "application/json"},
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=20) as resp:
+                return json.loads(resp.read().decode("utf-8"))
+        except Exception:
+            continue
+    return None
 
 
 def normalize_reason_text(raw: str) -> str:
@@ -460,7 +464,11 @@ def populate_rating_reasons(shelves: list[dict[str, Any]]) -> None:
         for k in (os.environ.get("GEMINI_API_KEY", ""), os.environ.get("GEMINI_API_KEY_FALLBACK", ""))
         if k.strip()
     ]
-    tavily_key = os.environ.get("TAVILY_API_KEY", "").strip()
+    tavily_keys = [
+        k.strip()
+        for k in (os.environ.get("TAVILY_API_KEY", ""), os.environ.get("TAVILY_API_KEY_FALLBACK", ""))
+        if k.strip()
+    ]
     cache = load_rating_reasons_cache()
     if not gemini_keys:
         print("GEMINI_API_KEY not set — reusing cached rating reasons only.")
@@ -495,15 +503,15 @@ def populate_rating_reasons(shelves: list[dict[str, Any]]) -> None:
                     if reason:
                         cache[ck] = reason
 
-        # Step 2: Live Tavily + Gemini for remaining uncached movies (capped at 45/run to protect free tier!)
-        if tavily_key:
+        # Step 2: Live Tavily + Gemini for remaining uncached movies (failover across 2 keys, capped at 85/run)
+        if tavily_keys:
             remaining = [(ck, it) for ck, it in unique_movies.items() if ck not in cache]
             looked_up = 0
-            for ck, it in remaining[:45]:
+            for ck, it in remaining[:85]:
                 title = it["t"]
                 year = it.get("y") or 0
                 q = f'"{title}" {year if year else ""} MPAA rating "Rated" for'.strip()
-                t_res = tavily_search(tavily_key, q)
+                t_res = tavily_search(tavily_keys, q)
                 if not t_res:
                     continue
                 snippets = []
