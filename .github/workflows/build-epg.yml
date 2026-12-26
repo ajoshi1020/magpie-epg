@@ -29,6 +29,11 @@ jobs:
       - name: Build compact EPG bundles
         run: python3 build_epg.py
 
+      - name: Build curated VOD shelves (TMDB)
+        env:
+          TMDB_API_KEY: ${{ secrets.TMDB_API_KEY }}
+        run: python3 build_vod_curated.py
+
       - name: Upload Pages artifact
         uses: actions/upload-pages-artifact@v3
         with:
