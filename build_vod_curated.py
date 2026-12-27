@@ -112,6 +112,9 @@ def convert_item(raw: dict[str, Any], media_type: str) -> dict[str, Any] | None:
     bd = raw.get("backdrop_path")
     if bd:
         out["bd"] = bd
+    poster = raw.get("poster_path")
+    if poster:
+        out["p"] = poster
     return out
 
 
