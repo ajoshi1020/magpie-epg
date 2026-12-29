@@ -635,6 +635,99 @@ def populate_rating_reasons(shelves: list[dict[str, Any]]) -> None:
     REASONS_CACHE_OUT.write_text(json.dumps(cache, separators=(",", ":")), encoding="utf-8")
 
 
+def sync_tmdb_meta_to_supabase(api_key: str, shelves: list[dict[str, Any]]) -> None:
+    """Persist full TMDB metadata for curated shelf items (0 extra calls) and
+    backfill existing magpie_titles rows where tmdb_meta is still NULL."""
+    supa_url = os.environ.get("SUPABASE_URL", "").strip()
+    supa_key = os.environ.get("SUPABASE_SERVICE_KEY", "").strip()
+    if not supa_url or not supa_key:
+        return
+
+    # 1. Upsert enriched items from curated shelves (0 extra TMDB calls!)
+    curated_by_key: dict[str, dict[str, Any]] = {}
+    for shelf in shelves:
+        for item in shelf["items"]:
+            if not (item.get("ov") or item.get("cert") or item.get("cast") or item.get("rt") or item.get("sc")):
+                continue
+            ck = f"{item['n']}:{item.get('y', 0)}"
+            if ck not in curated_by_key:
+                meta = {k: v for k, v in item.items() if k != "rr"}
+                curated_by_key[ck] = meta
+
+    # 2. Check which existing Supabase rows still have tmdb_meta = NULL
+    null_rows = supabase_req(
+        "GET",
+        "magpie_titles?tmdb_meta=is.null&select=key,title,year,is_series,rating_reason&limit=250",
+    ) or []
+
+    upsert_rows: list[dict[str, Any]] = []
+    backfilled = 0
+    reused = 0
+    for row in null_rows:
+        ck = str(row.get("key") or "")
+        if not ck:
+            continue
+        meta = curated_by_key.get(ck)
+        if meta:
+            reused += 1
+        elif backfilled < 200:
+            raw_title = str(row.get("title") or "").strip()
+            year = int(row.get("year") or 0)
+            is_series = bool(row.get("is_series"))
+            if not raw_title:
+                continue
+            mtype = "tv" if is_series else "movie"
+            q: dict[str, Any] = {"query": raw_title, "include_adult": "false"}
+            if 1900 < year < 2100:
+                q["first_air_date_year" if is_series else "year"] = year
+            try:
+                sr = tmdb_get(api_key, f"/search/{mtype}", q)
+                results = sr.get("results") or []
+                if not results:
+                    continue
+                built = convert_item(results[0], mtype)
+                if not built:
+                    continue
+                enrich_item(api_key, built)
+                meta = built
+                backfilled += 1
+            except Exception as exc:
+                print(f"  ! tmdb backfill failed for {ck}: {exc}", file=sys.stderr)
+                continue
+        if meta:
+            upsert_rows.append({
+                "key": ck,
+                "title": str(meta.get("t") or row.get("title") or ""),
+                "year": int(meta.get("y") or row.get("year") or 0),
+                "is_series": bool(row.get("is_series") or meta.get("m") == "tv"),
+                "tmdb_meta": meta,
+                "rating_reason": str(row.get("rating_reason") or ""),
+                "status": "done" if (row.get("rating_reason") or meta.get("m") == "tv") else "pending",
+            })
+
+    # Also seed any curated shelf items not yet in Supabase
+    seen_null_keys = {str(r.get("key") or "") for r in null_rows}
+    for ck, meta in curated_by_key.items():
+        if ck in seen_null_keys:
+            continue
+        row_obj: dict[str, Any] = {
+            "key": ck,
+            "title": str(meta.get("t") or ""),
+            "year": int(meta.get("y") or 0),
+            "is_series": meta.get("m") == "tv",
+            "tmdb_meta": meta,
+        }
+        upsert_rows.append(row_obj)
+
+    with_rr = [r for r in upsert_rows if "rating_reason" in r]
+    without_rr = [r for r in upsert_rows if "rating_reason" not in r]
+    for start in range(0, len(with_rr), 100):
+        supabase_req("POST", "magpie_titles?on_conflict=key", with_rr[start : start + 100])
+    for start in range(0, len(without_rr), 100):
+        supabase_req("POST", "magpie_titles?on_conflict=key", without_rr[start : start + 100])
+    print(f"  ✓ Supabase tmdb_meta sync: {reused} reused from shelves, {backfilled} backfilled from TMDB, {len(upsert_rows)} total upserted")
+
+
 def main() -> int:
     api_key = os.environ.get("TMDB_API_KEY", "").strip()
     if not api_key:
@@ -651,6 +744,11 @@ def main() -> int:
         populate_rating_reasons(payload["shelves"])
     except Exception as exc:
         print(f"  ! rating reasons step skipped: {exc}", file=sys.stderr)
+
+    try:
+        sync_tmdb_meta_to_supabase(api_key, payload["shelves"])
+    except Exception as exc:
+        print(f"  ! supabase tmdb_meta sync skipped: {exc}", file=sys.stderr)
 
     OUT_PATH.parent.mkdir(parents=True, exist_ok=True)
     OUT_PATH.write_text(json.dumps(payload, separators=(",", ":")), encoding="utf-8")
