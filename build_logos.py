@@ -16,9 +16,11 @@ TREE_URL = "https://api.github.com/repos/tv-logo/tv-logos/git/trees/main?recursi
 OUT_PATH = Path(__file__).parent / "dist" / "channel_logos.json"
 REGIONS = ("united-states", "canada", "united-kingdom", "india", "international")
 _REGION_SUFFIXES = (
-    "-us", "-ca", "-uk", "-in", "-hz", "-logo", "-network", "-channel", "-tv",
-    "-hd", "-uhd", "-4k", "-east", "-west", "-white", "-black", "-dark", "-light",
+    "-us", "-ca", "-uk", "-in", "-hz", "-logo", "-hd", "-uhd", "-4k",
+    "-east", "-west", "-white", "-black", "-dark", "-light",
 )
+# Generic network words that cause collisions if stripped blindly (e.g. comedy-tv -> "comedy")
+_COLLISION_WORDS = {"comedy", "action", "movie", "movies", "news", "sports", "sport", "music", "kids", "family", "drama", "cinema", "classic", "live", "one", "plus", "world", "prime", "star", "sky", "sony"}
 _NON_ALNUM = re.compile(r"[^a-z0-9]+")
 
 
@@ -72,6 +74,15 @@ def main() -> int:
         for k in keys:
             if len(k) >= 2 and k not in logos:
                 logos[k] = rel
+        # Also safely add base name without trailing "network"/"channel" only when result isn't generic
+        for extra_suf in ("-network", "-channel"):
+            if trimmed.endswith(extra_suf):
+                base = norm_key(trimmed[: -len(extra_suf)])
+                if len(base) >= 3 and base not in _COLLISION_WORDS and base not in logos:
+                    logos[base] = rel
+        # Alias c-span-1 -> c-span
+        if norm_key(trimmed) == "c span 1" and "c span" not in logos:
+            logos["c span"] = rel
 
     OUT_PATH.parent.mkdir(parents=True, exist_ok=True)
     OUT_PATH.write_text(json.dumps(logos, separators=(",", ":")), encoding="utf-8")
