@@ -30,6 +30,9 @@ jobs:
       - name: Build compact EPG bundles
         run: python3 build_epg.py
 
+      - name: Build channel logo index (tv-logo/tv-logos)
+        run: python3 build_logos.py
+
       - name: Build curated VOD shelves (TMDB)
         env:
           TMDB_API_KEY: ${{ secrets.TMDB_API_KEY }}
